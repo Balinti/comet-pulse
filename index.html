@@ -1,0 +1,616 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Comet Pulse - Free HTML5 Game</title>
+  <meta name="description" content="Play Comet Pulse - Steer your orbital arc to intercept incoming comets before they hit the core.">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#0a0a1a">
+  <meta property="og:title" content="Comet Pulse - Free HTML5 Game">
+  <meta property="og:description" content="Steer your orbital arc to intercept incoming comets before they hit the core. How long can you survive?">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://balinti.github.io/comet-pulse/">
+  <meta property="og:image" content="https://balinti.github.io/comet-pulse/og.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%;
+      background: #06060f;
+      display: flex; align-items: center; justify-content: center;
+      overflow: hidden;
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      touch-action: none;
+    }
+    #wrap {
+      position: relative;
+      width: min(420px, 100vw);
+      height: min(750px, 100vh);
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      border-radius: 0;
+    }
+  </style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<script>
+(function(){
+'use strict';
+
+// ── canvas setup ──────────────────────────────────────────────────────────────
+const wrap = document.getElementById('wrap');
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W, H, CX, CY, DPR;
+
+function resize() {
+  DPR = window.devicePixelRatio || 1;
+  W = wrap.clientWidth;
+  H = wrap.clientHeight;
+  canvas.width = W * DPR;
+  canvas.height = H * DPR;
+  ctx.scale(DPR, DPR);
+  CX = W / 2;
+  CY = H / 2;
+}
+resize();
+window.addEventListener('resize', () => { resize(); });
+
+// ── constants ─────────────────────────────────────────────────────────────────
+const TAU = Math.PI * 2;
+const ARC_SPAN = (100 / 360) * TAU;   // 100° in radians
+const RING_R = () => Math.min(W, H) * 0.38;
+const CORE_R = () => Math.min(W, H) * 0.09;
+const COMET_SPAWN_R = () => Math.min(W, H) * 0.49;
+const ARC_W = 8;
+
+// ── state ─────────────────────────────────────────────────────────────────────
+let state = 'start';
+let score = 0;
+let best = parseInt(localStorage.getItem('cometpulse_best') || '0', 10);
+
+// arc
+let arcAngle = -Math.PI / 2;   // angle of arc CENTER (radians)
+let arcDir = 1;                 // +1 clockwise, -1 counter-clockwise
+let arcSpeed = 0;               // current angular speed rad/s
+
+// comets
+let comets = [];
+let particles = [];
+let shakeTimer = 0;
+let shakeAmt = 0;
+
+// timing
+let lastTime = 0;
+let elapsed = 0;   // total game time seconds
+let hue = 200;
+
+// difficulty ramp
+function getSpawnInterval() {
+  // starts at 1.4s, drops to 0.45s over 90s
+  return Math.max(0.45, 1.4 - elapsed * 0.011);
+}
+function getCometSpeed() {
+  // starts at 130 px/s, ramps to 340
+  return Math.min(340, 130 + elapsed * 2.4);
+}
+let spawnTimer = 0;
+
+// ── helpers ───────────────────────────────────────────────────────────────────
+function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function angleDiff(a, b) {
+  // signed difference a→b, range (-π, π]
+  let d = ((b - a) % TAU + TAU) % TAU;
+  if (d > Math.PI) d -= TAU;
+  return d;
+}
+function rng(lo, hi) { return lo + Math.random() * (hi - lo); }
+
+// ── comet factory ─────────────────────────────────────────────────────────────
+function spawnComet() {
+  const angle = rng(0, TAU);
+  const r = COMET_SPAWN_R();
+  const x = CX + Math.cos(angle) * r;
+  const y = CY + Math.sin(angle) * r;
+  const speed = getCometSpeed();
+  const dx = (CX - x) / (r / speed);
+  const dy = (CY - y) / (r / speed);
+  comets.push({
+    x, y,
+    dx: (CX - x),
+    dy: (CY - y),
+    speed,
+    angle,          // spawn angle on ring (for proximity)
+    r: 6,
+    hue: rng(0, 360),
+    tail: [],
+    dead: false,
+    caught: false,
+  });
+}
+
+// ── particle factory ──────────────────────────────────────────────────────────
+function burst(x, y, h, n) {
+  for (let i = 0; i < n; i++) {
+    const ang = rng(0, TAU);
+    const spd = rng(60, 220);
+    particles.push({
+      x, y,
+      vx: Math.cos(ang) * spd,
+      vy: Math.sin(ang) * spd,
+      life: 1,
+      decay: rng(1.4, 2.8),
+      r: rng(2, 5),
+      hue: h + rng(-25, 25),
+    });
+  }
+}
+
+function ringBurst(cx, cy, ringR, h) {
+  // ring of particles along the arc ring
+  for (let i = 0; i < 18; i++) {
+    const a = rng(0, TAU);
+    const spd = rng(30, 100);
+    particles.push({
+      x: cx + Math.cos(a) * ringR,
+      y: cy + Math.sin(a) * ringR,
+      vx: Math.cos(a) * spd,
+      vy: Math.sin(a) * spd,
+      life: 1,
+      decay: rng(1.0, 2.0),
+      r: rng(1, 3),
+      hue: h,
+    });
+  }
+}
+
+// ── arc speed formula ─────────────────────────────────────────────────────────
+function getArcSpeed() {
+  // ramps from 1.2 rad/s to 2.4 rad/s
+  return Math.min(2.4, 1.2 + elapsed * 0.014);
+}
+
+// ── tap handler ───────────────────────────────────────────────────────────────
+function onTap() {
+  if (state === 'start') {
+    startGame();
+    return;
+  }
+  if (state === 'gameover') {
+    startGame();
+    return;
+  }
+  if (state === 'playing') {
+    arcDir *= -1;
+  }
+}
+
+canvas.addEventListener('pointerdown', e => { e.preventDefault(); onTap(); });
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'Enter') {
+    e.preventDefault();
+    onTap();
+  }
+});
+
+// ── game lifecycle ────────────────────────────────────────────────────────────
+function startGame() {
+  state = 'playing';
+  score = 0;
+  elapsed = 0;
+  arcAngle = -Math.PI / 2;
+  arcDir = 1;
+  comets = [];
+  particles = [];
+  shakeTimer = 0;
+  spawnTimer = 0;
+  hue = 200;
+  lastTime = performance.now();
+}
+
+function gameOver() {
+  state = 'gameover';
+  if (score > best) {
+    best = score;
+    localStorage.setItem('cometpulse_best', best);
+  }
+  shakeTimer = 0.55;
+  shakeAmt = 14;
+  ringBurst(CX, CY, RING_R(), hue);
+}
+
+// ── update ────────────────────────────────────────────────────────────────────
+function update(dt) {
+  elapsed += dt;
+  hue = (hue + dt * 18) % 360;
+
+  // arc rotation
+  arcSpeed = getArcSpeed();
+  arcAngle += arcDir * arcSpeed * dt;
+
+  // shake decay
+  if (shakeTimer > 0) shakeTimer -= dt;
+
+  // spawn comets
+  spawnTimer -= dt;
+  if (spawnTimer <= 0) {
+    spawnComet();
+    spawnTimer = getSpawnInterval();
+  }
+
+  const rR = RING_R();
+  const cR = CORE_R();
+
+  // update comets
+  for (let i = comets.length - 1; i >= 0; i--) {
+    const cm = comets[i];
+    if (cm.dead) { comets.splice(i, 1); continue; }
+
+    // normalise direction
+    const len = Math.sqrt(cm.dx * cm.dx + cm.dy * cm.dy);
+    const nvx = cm.dx / len;
+    const nvy = cm.dy / len;
+
+    cm.x += nvx * cm.speed * dt;
+    cm.y += nvy * cm.speed * dt;
+
+    // store tail
+    cm.tail.push({ x: cm.x, y: cm.y });
+    if (cm.tail.length > 14) cm.tail.shift();
+
+    // distance from center
+    const cx = cm.x - CX;
+    const cy = cm.y - CY;
+    const dist = Math.sqrt(cx * cx + cy * cy);
+
+    // check catch: is comet within arc span AND near ring radius?
+    const cometAngle = Math.atan2(cy, cx);
+    const arcHalf = ARC_SPAN / 2;
+    const diff = Math.abs(angleDiff(arcAngle, cometAngle));
+    const nearRing = Math.abs(dist - rR) < 22;
+
+    if (nearRing && diff <= arcHalf) {
+      // CAUGHT
+      score++;
+      burst(cm.x, cm.y, cm.hue, 22);
+      cm.dead = true;
+      continue;
+    }
+
+    // hit core?
+    if (dist <= cR + 4) {
+      burst(cm.x, cm.y, cm.hue, 30);
+      cm.dead = true;
+      gameOver();
+      return;
+    }
+
+    // out of bounds (past center, escaped)
+    if (dist > COMET_SPAWN_R() * 1.1) {
+      cm.dead = true;
+    }
+  }
+
+  // update particles
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vx *= 0.88;
+    p.vy *= 0.88;
+    p.life -= p.decay * dt;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+}
+
+// ── draw ──────────────────────────────────────────────────────────────────────
+function drawBg() {
+  ctx.fillStyle = '#06060f';
+  ctx.fillRect(0, 0, W, H);
+
+  // subtle star field
+  ctx.save();
+  ctx.globalAlpha = 0.35;
+  // static stars drawn once via deterministic positions
+  for (let i = 0; i < 80; i++) {
+    const sx = (Math.sin(i * 127.1) * 0.5 + 0.5) * W;
+    const sy = (Math.sin(i * 311.7) * 0.5 + 0.5) * H;
+    const sr = (Math.sin(i * 53.3) * 0.5 + 0.5) * 1.4 + 0.3;
+    ctx.beginPath();
+    ctx.arc(sx, sy, sr, 0, TAU);
+    ctx.fillStyle = `hsl(${(hue + i * 4.3) % 360},60%,85%)`;
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawCore() {
+  const r = CORE_R();
+
+  // outer glow
+  const grd = ctx.createRadialGradient(CX, CY, 0, CX, CY, r * 2.2);
+  grd.addColorStop(0, `hsla(${hue},90%,70%,0.18)`);
+  grd.addColorStop(1, 'transparent');
+  ctx.beginPath();
+  ctx.arc(CX, CY, r * 2.2, 0, TAU);
+  ctx.fillStyle = grd;
+  ctx.fill();
+
+  // core circle
+  ctx.beginPath();
+  ctx.arc(CX, CY, r, 0, TAU);
+  ctx.fillStyle = `hsl(${hue},80%,25%)`;
+  ctx.fill();
+  ctx.strokeStyle = `hsl(${hue},90%,60%)`;
+  ctx.lineWidth = 2.5;
+  ctx.stroke();
+
+  // inner glow
+  const ig = ctx.createRadialGradient(CX, CY, 0, CX, CY, r);
+  ig.addColorStop(0, `hsla(${hue},100%,90%,0.55)`);
+  ig.addColorStop(1, 'transparent');
+  ctx.beginPath();
+  ctx.arc(CX, CY, r, 0, TAU);
+  ctx.fillStyle = ig;
+  ctx.fill();
+}
+
+function drawOrbitRing() {
+  const r = RING_R();
+  ctx.beginPath();
+  ctx.arc(CX, CY, r, 0, TAU);
+  ctx.strokeStyle = `hsla(${hue},40%,55%,0.18)`;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+}
+
+function arcProximity() {
+  // returns 0..1 glow based on nearest approaching comet
+  if (!comets.length) return 0;
+  const rR = RING_R();
+  let nearest = Infinity;
+  for (const cm of comets) {
+    const cx = cm.x - CX;
+    const cy = cm.y - CY;
+    const dist = Math.sqrt(cx * cx + cy * cy);
+    const cometAngle = Math.atan2(cy, cx);
+    const diff = Math.abs(angleDiff(arcAngle, cometAngle));
+    if (diff < ARC_SPAN) {
+      nearest = Math.min(nearest, dist - rR);
+    }
+  }
+  if (nearest === Infinity) return 0;
+  return clamp(1 - Math.abs(nearest) / 80, 0, 1);
+}
+
+function drawArc() {
+  const r = RING_R();
+  const start = arcAngle - ARC_SPAN / 2;
+  const end = arcAngle + ARC_SPAN / 2;
+  const prox = arcProximity();
+
+  // glow halo
+  ctx.save();
+  ctx.shadowColor = `hsl(${hue},100%,65%)`;
+  ctx.shadowBlur = lerp(12, 32, prox);
+
+  ctx.beginPath();
+  ctx.arc(CX, CY, r, start, end);
+  ctx.strokeStyle = `hsl(${hue},100%,${lerp(62, 88, prox)}%)`;
+  ctx.lineWidth = ARC_W + prox * 4;
+  ctx.lineCap = 'round';
+  ctx.stroke();
+  ctx.restore();
+
+  // bright core line
+  ctx.beginPath();
+  ctx.arc(CX, CY, r, start, end);
+  ctx.strokeStyle = `hsl(${hue},100%,95%)`;
+  ctx.lineWidth = 2;
+  ctx.lineCap = 'round';
+  ctx.stroke();
+}
+
+function drawComets() {
+  for (const cm of comets) {
+    if (cm.dead) continue;
+
+    // tail
+    if (cm.tail.length > 1) {
+      for (let i = 1; i < cm.tail.length; i++) {
+        const t = i / cm.tail.length;
+        ctx.beginPath();
+        ctx.moveTo(cm.tail[i - 1].x, cm.tail[i - 1].y);
+        ctx.lineTo(cm.tail[i].x, cm.tail[i].y);
+        ctx.strokeStyle = `hsla(${cm.hue},100%,70%,${t * 0.7})`;
+        ctx.lineWidth = cm.r * t * 1.6;
+        ctx.lineCap = 'round';
+        ctx.stroke();
+      }
+    }
+
+    // head glow
+    ctx.save();
+    ctx.shadowColor = `hsl(${cm.hue},100%,70%)`;
+    ctx.shadowBlur = 14;
+    ctx.beginPath();
+    ctx.arc(cm.x, cm.y, cm.r, 0, TAU);
+    ctx.fillStyle = `hsl(${cm.hue},100%,78%)`;
+    ctx.fill();
+    ctx.restore();
+
+    // bright core
+    ctx.beginPath();
+    ctx.arc(cm.x, cm.y, cm.r * 0.5, 0, TAU);
+    ctx.fillStyle = '#fff';
+    ctx.fill();
+  }
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    ctx.globalAlpha = Math.max(0, p.life);
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r * p.life, 0, TAU);
+    ctx.fillStyle = `hsl(${p.hue},100%,70%)`;
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawHUD() {
+  // score
+  ctx.fillStyle = '#fff';
+  ctx.font = `bold ${Math.round(W * 0.09)}px system-ui`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  ctx.fillText(score, CX, H * 0.045);
+
+  // best
+  ctx.font = `${Math.round(W * 0.032)}px system-ui`;
+  ctx.fillStyle = `hsla(${hue},80%,70%,0.7)`;
+  ctx.fillText('BEST  ' + best, CX, H * 0.045 + W * 0.1);
+}
+
+function drawStartScreen() {
+  drawBg();
+  drawCore();
+  drawOrbitRing();
+
+  // title
+  const ts = Math.round(W * 0.11);
+  ctx.save();
+  ctx.shadowColor = `hsl(${hue},100%,65%)`;
+  ctx.shadowBlur = 22;
+  ctx.font = `bold ${ts}px system-ui`;
+  ctx.fillStyle = `hsl(${hue},100%,78%)`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('COMET', CX, CY - ts * 0.7);
+  ctx.fillText('PULSE', CX, CY + ts * 0.05);
+  ctx.restore();
+
+  // subtitle
+  ctx.font = `${Math.round(W * 0.038)}px system-ui`;
+  ctx.fillStyle = 'rgba(255,255,255,0.55)';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('TAP TO REVERSE ARC', CX, CY + ts * 0.85);
+  ctx.fillText('INTERCEPT COMETS • PROTECT THE CORE', CX, CY + ts * 0.85 + W * 0.06);
+
+  // tap prompt pulse
+  const pulse = 0.65 + 0.35 * Math.sin(performance.now() * 0.003);
+  ctx.font = `bold ${Math.round(W * 0.048)}px system-ui`;
+  ctx.fillStyle = `rgba(255,255,255,${pulse})`;
+  ctx.fillText('TAP TO START', CX, CY + ts * 1.7);
+
+  if (best > 0) {
+    ctx.font = `${Math.round(W * 0.032)}px system-ui`;
+    ctx.fillStyle = `hsla(${hue},80%,70%,0.65)`;
+    ctx.fillText('BEST  ' + best, CX, H * 0.9);
+  }
+}
+
+function drawGameOverScreen() {
+  drawBg();
+  drawCore();
+  drawOrbitRing();
+  drawParticles();
+
+  // overlay
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  ctx.save();
+  ctx.shadowColor = '#ff4466';
+  ctx.shadowBlur = 20;
+  ctx.font = `bold ${Math.round(W * 0.09)}px system-ui`;
+  ctx.fillStyle = '#ff6680';
+  ctx.fillText('CORE DESTROYED', CX, CY - W * 0.22);
+  ctx.restore();
+
+  ctx.font = `${Math.round(W * 0.038)}px system-ui`;
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  ctx.fillText('SCORE', CX, CY - W * 0.09);
+
+  ctx.save();
+  ctx.shadowColor = `hsl(${hue},100%,65%)`;
+  ctx.shadowBlur = 14;
+  ctx.font = `bold ${Math.round(W * 0.16)}px system-ui`;
+  ctx.fillStyle = '#fff';
+  ctx.fillText(score, CX, CY + W * 0.04);
+  ctx.restore();
+
+  if (score >= best) {
+    ctx.font = `bold ${Math.round(W * 0.045)}px system-ui`;
+    ctx.fillStyle = `hsl(${hue},100%,72%)`;
+    ctx.fillText('NEW BEST!', CX, CY + W * 0.16);
+  } else {
+    ctx.font = `${Math.round(W * 0.036)}px system-ui`;
+    ctx.fillStyle = `hsla(${hue},80%,65%,0.7)`;
+    ctx.fillText('BEST  ' + best, CX, CY + W * 0.16);
+  }
+
+  const pulse = 0.65 + 0.35 * Math.sin(performance.now() * 0.003);
+  ctx.font = `bold ${Math.round(W * 0.048)}px system-ui`;
+  ctx.fillStyle = `rgba(255,255,255,${pulse})`;
+  ctx.fillText('TAP TO RETRY', CX, CY + W * 0.32);
+}
+
+// ── main loop ─────────────────────────────────────────────────────────────────
+function loop(ts) {
+  requestAnimationFrame(loop);
+
+  const dt = Math.min((ts - lastTime) / 1000, 0.05);
+  lastTime = ts;
+  hue = (hue + dt * 16) % 360;
+
+  if (state === 'start') {
+    drawStartScreen();
+    return;
+  }
+
+  if (state === 'gameover') {
+    update(0); // let particles drain
+    drawGameOverScreen();
+    return;
+  }
+
+  // playing
+  update(dt);
+
+  // shake offset
+  let sx = 0, sy = 0;
+  if (shakeTimer > 0) {
+    const mag = shakeAmt * (shakeTimer / 0.55);
+    sx = rng(-mag, mag);
+    sy = rng(-mag, mag);
+  }
+
+  ctx.save();
+  ctx.translate(sx, sy);
+  drawBg();
+  drawOrbitRing();
+  drawParticles();
+  drawComets();
+  drawArc();
+  drawCore();
+  drawHUD();
+  ctx.restore();
+}
+
+requestAnimationFrame(ts => { lastTime = ts; loop(ts); });
+
+})();
+</script>
+</body>
+</html>
